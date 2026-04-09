@@ -1,0 +1,293 @@
+#include <TinyGPS++.h>
+#include <Keypad.h>
+#include <Servo.h>
+
+// --- NAVIGATION CONFIG ---
+#define STOP_DIST      5      
+#define CRUISE_PWM     170    
+#define K_P            3.0    
+#define MIN_PWM        80     
+#define HEADING_OFFSET 12     
+#define LPF_BETA       0.2    
+
+// --- MOTOR PINS ---
+#define ENA 3
+#define IN1 4
+#define IN2 5
+#define IN3 9
+#define IN4 10
+#define ENB 11
+
+// --- SENSOR & ACTUATOR PINS ---
+#define TRIG_PIN       7
+#define ECHO_PIN       8
+#define OBSTACLE_DIST  40 // Centimeters
+#define SERVO_PIN      6
+#define BUZZER_PIN     12
+
+#define BOX_LOCKED     0
+#define BOX_UNLOCKED   90
+Servo boxServo;
+
+// --- KEYPAD CONFIG (4x5) ---
+const byte ROWS = 4; 
+const byte COLS = 5; 
+char keys[ROWS][COLS] = {
+  {'*','7','4','1','B'},
+  {'0','8','5','2','D'},
+  {'A','9','6','3','F'},
+  {'#','C','E','G','H'} 
+};
+byte rowPins[ROWS] = {22, 24, 26, 28}; 
+byte colPins[COLS] = {30, 32, 34, 36, 38}; 
+Keypad keypad = Keypad(makeKeymap(keys), rowPins, colPins, ROWS, COLS);
+
+// --- SYSTEM STATE ---
+TinyGPSPlus gps;
+double curLat, curLon, dstLat, dstLon, hmLat, hmLon;
+float filteredHdg = 0;
+String compassBuf = "";
+
+int systemState = 0; // 0:IDLE, 1:OUTBOUND, 2:LOCKED_WAIT, 3:UNLOCKED, 4:INBOUND, 5:EVADE
+int previousState = 0;
+unsigned long evadeTimer = 0;
+
+String inputOTP = "";
+String correctOTP = "3232"; 
+unsigned long unlockTimer = 0;
+const unsigned long UNLOCK_DURATION = 30000; 
+
+void setup() {
+  Serial.begin(115200);   
+  Serial1.begin(9600); Serial2.begin(9600); Serial3.begin(9600);
+  
+  pinMode(ENA, OUTPUT); pinMode(IN1, OUTPUT); pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT); pinMode(IN4, OUTPUT); pinMode(ENB, OUTPUT);
+  
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+
+  stopMotors();
+  boxServo.attach(SERVO_PIN);
+  boxServo.write(BOX_LOCKED);
+
+  Serial2.println("=== SYSTEM V76: UNIFIED DELIVERY ARCHITECTURE ===");
+}
+
+void loop() {
+  // 1. ALWAYS flush the GPS buffer
+  while (Serial1.available() > 0) gps.encode(Serial1.read());
+  
+  // 2. ALWAYS read compass
+  updateHeading();
+
+  // 3. OBSTACLE SCAN (Only during active movement)
+  if (systemState == 1 || systemState == 4) {
+    long distCM = checkObstacle();
+    if (distCM > 0 && distCM < OBSTACLE_DIST) {
+      Serial2.println("OBSTACLE DETECTED. EVADING.");
+      previousState = systemState; // Remember where we were going
+      systemState = 5;             // Trigger Evade State
+      evadeTimer = millis();
+    }
+  }
+
+  // 4. EXECUTE STATE LOGIC
+  switch (systemState) {
+    case 0: // IDLE
+      checkBT();
+      break;
+
+    case 1: // OUTBOUND
+      if (reachedTarget()) {
+        stopMotors();
+        systemState = 2;
+        inputOTP = "";
+        Serial2.println("TARGET REACHED. ENTER OTP.");
+      } else {
+        navigate();
+      }
+      break;
+
+    case 2: // LOCKED_WAIT
+      pollKeypad();
+      break;
+
+    case 3: // UNLOCKED
+      if (millis() - unlockTimer > UNLOCK_DURATION) {
+        boxServo.write(BOX_LOCKED);
+        dstLat = hmLat; dstLon = hmLon; 
+        systemState = 4;
+        Serial2.println("TIME UP. BOX LOCKED. RETURNING HOME.");
+      }
+      break;
+
+    case 4: // INBOUND
+      if (reachedTarget()) {
+        stopMotors();
+        systemState = 0; 
+        Serial2.println("MISSION COMPLETE. STANDBY.");
+      } else {
+        navigate();
+      }
+      break;
+      
+    case 5: // EVADE
+      if (millis() - evadeTimer < 1500) {
+        reverseMotors();
+      } else {
+        stopMotors();
+        systemState = previousState; // Resume mission
+        Serial2.println("EVASION COMPLETE. RESUMING.");
+      }
+      break;
+  }
+}
+
+// --- HELPER FUNCTIONS ---
+
+long checkObstacle() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+  
+  // 4000us timeout prevents GPS buffer overflow if ping is lost
+  long duration = pulseIn(ECHO_PIN, HIGH, 4000); 
+  if (duration == 0) return 999; 
+  return (duration * 0.0343) / 2;
+}
+
+bool reachedTarget() {
+  if (!gps.location.isValid()) return false;
+  curLat = gps.location.lat(); 
+  curLon = gps.location.lng();
+  double dist = TinyGPSPlus::distanceBetween(curLat, curLon, dstLat, dstLon);
+  return (dist < STOP_DIST);
+}
+
+void pollKeypad() {
+  char key = keypad.getKey();
+  if (key) {
+    if (key == '#') { 
+      if (inputOTP == correctOTP) {
+        Serial2.println("OTP CORRECT. UNLOCKING.");
+        boxServo.write(BOX_UNLOCKED);
+        unlockTimer = millis(); 
+        systemState = 3;
+      } else {
+        Serial2.println("OTP FAILED. TRY AGAIN.");
+        inputOTP = "";
+        errorBeep();
+      }
+    } else if (key == '*') { 
+      inputOTP = "";
+      Serial2.println("CLEARED.");
+    } else {
+      inputOTP += key;
+    }
+  }
+}
+
+void errorBeep() {
+  // Rapid beeps while actively reading the GPS
+  for (int i = 0; i < 3; i++) {
+    digitalWrite(BUZZER_PIN, HIGH);
+    unsigned long startBeep = millis();
+    while (millis() - startBeep < 100) {
+      while (Serial1.available() > 0) gps.encode(Serial1.read());
+    }
+    
+    digitalWrite(BUZZER_PIN, LOW);
+    unsigned long startSilence = millis();
+    while (millis() - startSilence < 100) {
+      while (Serial1.available() > 0) gps.encode(Serial1.read());
+    }
+  }
+}
+
+void updateHeading() {
+  while (Serial3.available() > 0) {
+    char c = (char)Serial3.read();
+    if (c == '<') compassBuf = "";
+    else if (c == '>') {
+      float rawVal = compassBuf.toFloat();
+      float val = (360.0 - rawVal) + HEADING_OFFSET;
+      while (val >= 360) val -= 360;
+      while (val < 0) val += 360;
+      filteredHdg = (filteredHdg * (1.0 - LPF_BETA)) + (val * LPF_BETA);
+    } else compassBuf += c;
+  }
+}
+
+void navigate() {
+  double target = TinyGPSPlus::courseTo(curLat, curLon, dstLat, dstLon);
+  double err = target - filteredHdg;
+  if (err < -180) err += 360; if (err > 180) err -= 360;
+
+  if (abs(err) > 45) { 
+    if (err > 0) { 
+      digitalWrite(IN1, LOW);  digitalWrite(IN2, LOW);  analogWrite(ENA, 0); 
+      digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW);  analogWrite(ENB, 255); 
+    } else { 
+      digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW);  analogWrite(ENA, 255); 
+      digitalWrite(IN3, LOW);  digitalWrite(IN4, LOW);  analogWrite(ENB, 0); 
+    }
+  } else {
+    int adjustment = abs(err) * K_P; 
+    int right_pwm = CRUISE_PWM;
+    int left_pwm = CRUISE_PWM;
+
+    if (err > 0) { 
+      right_pwm -= adjustment;
+      left_pwm += adjustment;
+    } else if (err < 0) { 
+      right_pwm += adjustment;
+      left_pwm -= adjustment;
+    }
+
+    right_pwm = constrain(right_pwm, MIN_PWM, 255);
+    left_pwm = constrain(left_pwm, MIN_PWM, 255);
+
+    digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW); analogWrite(ENA, right_pwm);
+    digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW); analogWrite(ENB, left_pwm);
+  }
+
+  static unsigned long lastLog = 0;
+  if (millis() - lastLog > 1000) {
+    lastLog = millis();
+    Serial2.print("H:"); Serial2.print((int)filteredHdg);
+    Serial2.print(" E:"); Serial2.print((int)err);
+    Serial2.print(" State:"); Serial2.println(systemState);
+  }
+}
+
+void reverseMotors() {
+  digitalWrite(IN1, LOW); digitalWrite(IN2, HIGH); analogWrite(ENA, CRUISE_PWM);
+  digitalWrite(IN3, LOW); digitalWrite(IN4, HIGH); analogWrite(ENB, CRUISE_PWM);
+}
+
+void stopMotors() {
+  digitalWrite(IN1, LOW); digitalWrite(IN2, LOW); analogWrite(ENA, 0);
+  digitalWrite(IN3, LOW); digitalWrite(IN4, LOW); analogWrite(ENB, 0);
+}
+
+void checkBT() {
+  static String b = "";
+  while (Serial2.available()) {
+    char c = (char)Serial2.read();
+    if (c == '\n') {
+      if (b.startsWith("D") && gps.location.isValid()) {
+        hmLat = gps.location.lat(); hmLon = gps.location.lng();
+        int comma = b.indexOf(',');
+        dstLat = b.substring(1, comma).toDouble();
+        dstLon = b.substring(comma + 1).toDouble();
+        systemState = 1; 
+        Serial2.println("ENGAGED.");
+      }
+      b = "";
+    } else b += c;
+  }
+}
